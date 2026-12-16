@@ -1,0 +1,159 @@
+name: Deploy homepage
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    uses: ./.github/workflows/check-homepage.yml
+
+  deploy:
+    name: Publish index.html
+    needs: check
+    if: github.repository == 'satoppy/satoppy.com' && github.ref == 'refs/heads/main' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    environment:
+      name: production
+      url: https://satoppy.com/
+    concurrency:
+      group: satoppy-production
+      cancel-in-progress: false
+    steps:
+      - name: Check out the tested commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify the file and current main branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f index.html || ! -s index.html || -L index.html ]]; then
+            echo "::error::Expected a non-empty, regular index.html file."
+            exit 1
+          fi
+          # A delayed run or a retry must not replace a newer release.
+          latest=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+          if [[ "$latest" != "$GITHUB_SHA" ]]; then
+            echo "::error::This commit is no longer the tip of main."
+            exit 1
+          fi
+
+      - name: Verify the XServer host key and publish via SFTP
+        shell: bash
+        env:
+          DEPLOY_FILE: ${{ vars.DEPLOY_FILE }}
+          SFTP_HOST: ${{ secrets.SFTP_HOST }}
+          SFTP_PORT: ${{ vars.SFTP_PORT }}
+          EXPECTED: ${{ vars.SFTP_HOST_FINGERPRINT }}
+          SFTP_USER: ${{ secrets.SFTP_USER }}
+          SFTP_PRIVATE_KEY: ${{ secrets.SFTP_PRIVATE_KEY }}
+          SFTP_KEY_PASSPHRASE: ${{ secrets.SFTP_KEY_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          export -n SFTP_PRIVATE_KEY SFTP_KEY_PASSPHRASE
+
+          if [[ ! "$SFTP_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]*\.(xsrv\.jp|xserver\.jp)$ || "$SFTP_PORT" != "10022" ]]; then
+            echo "::error::Check SFTP_HOST and SFTP_PORT in production."
+            exit 1
+          fi
+          if [[ ! "$EXPECTED" =~ ^SHA256:[A-Za-z0-9+/]{43}$ ]]; then
+            echo "::error::Check the ED25519 fingerprint format in production."
+            exit 1
+          fi
+          if [[ ! "$SFTP_USER" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ || -z "$SFTP_PRIVATE_KEY" || -z "$SFTP_KEY_PASSPHRASE" ]]; then
+            echo "::error::Check the user, private key and passphrase secrets in production."
+            exit 1
+          fi
+
+          if [[ "$DEPLOY_FILE" != "satoppy.com/public_html/index.html" ]]; then
+            echo "::error::DEPLOY_FILE must point to the satoppy.com homepage."
+            exit 1
+          fi
+
+          work=$(mktemp -d)
+          unset SSH_AGENT_PID SSH_AUTH_SOCK
+          cleanup() {
+            if [[ -n "${SSH_AGENT_PID:-}" ]]; then
+              ssh-agent -k >/dev/null 2>&1 || true
+            fi
+            rm -f "$work/known_hosts" "$work/askpass" "$work/askpass.used" "$work/agent"
+            rmdir "$work"
+          }
+          trap cleanup EXIT
+
+          # Pin the exact server key verified against the XServer control panel.
+          if ! ssh-keyscan -T 10 -p "$SFTP_PORT" -t ed25519 "$SFTP_HOST" > "$work/known_hosts" 2>/dev/null; then
+            echo "::error::Could not retrieve the ED25519 host key."
+            exit 1
+          fi
+          if ! actual=$(ssh-keygen -E sha256 -lf "$work/known_hosts" 2>/dev/null | awk '{print $2}' | sort -u) || [[ "$actual" != "$EXPECTED" ]]; then
+            echo "::error::Host key mismatch. Stop and verify the XServer fingerprint."
+            exit 1
+          fi
+          echo "ED25519 host key verified."
+
+          # Unlock the key in a temporary agent. The helper contains no secret value.
+          agent=$(ssh-agent -a "$work/agent" -s)
+          eval "$agent" >/dev/null
+          cat > "$work/askpass" <<'SH'
+          #!/bin/sh
+          # Do not retry a wrong passphrase in a non-interactive job.
+          [ ! -e "$0.used" ] || exit 1
+          touch "$0.used" || exit 1
+          printf '%s\n' "$SFTP_KEY_PASSPHRASE"
+          SH
+          chmod 700 "$work/askpass"
+          if ! printf '%s\n' "$SFTP_PRIVATE_KEY" | tr -d '\r' |
+            SSH_ASKPASS_REQUIRE=force SSH_ASKPASS="$work/askpass" SFTP_KEY_PASSPHRASE="$SFTP_KEY_PASSPHRASE" \
+            ssh-add -t 90 - >/dev/null 2>&1; then
+            echo "::error::Could not unlock the private key. Check the key and passphrase."
+            exit 1
+          fi
+          unset SFTP_PRIVATE_KEY SFTP_KEY_PASSPHRASE
+          echo "Private key loaded."
+
+          transfer() {
+            sftp -F /dev/null -b - -P "$SFTP_PORT" \
+              -o ConnectTimeout=10 -o PreferredAuthentications=publickey \
+              -o IdentityFile=none -o HostKeyAlgorithms=ssh-ed25519 \
+              -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null \
+              -o UserKnownHostsFile="$work/known_hosts" \
+              "$SFTP_USER@$SFTP_HOST" >/dev/null 2>&1
+          }
+
+          # Upload beside the live page, then replace it in a single rename.
+          staged="${DEPLOY_FILE%/*}/.index-$(openssl rand -hex 12).tmp"
+          if ! transfer <<SFTP
+          put index.html $staged
+          chmod 0644 $staged
+          rename $staged $DEPLOY_FILE
+          SFTP
+          then
+            # Only clean up this run's temporary upload.
+            transfer <<< "rm $staged" || true
+            echo "::error::SFTP publish failed. Check SSH access, directory permissions and rename support."
+            exit 1
+          fi
+          echo "Published index.html."
+
+      - name: Verify the live homepage
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if curl --fail --silent --show-error --max-time 15 \
+              "https://satoppy.com/?deploy=$GITHUB_SHA" | cmp -s index.html -; then
+              echo "The live homepage matches the tested file."
+              exit 0
+            fi
+            if [[ "$attempt" != 3 ]]; then sleep 5; fi
+          done
+          echo "::error::Upload completed, but the live homepage could not be verified."
+          exit 1
